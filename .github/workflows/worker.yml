@@ -1,0 +1,141 @@
+name: Stator worker
+
+on:
+  workflow_dispatch:
+    inputs:
+      task:
+        description: What the worker should build or change
+        required: true
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: stator-worker
+  cancel-in-progress: false
+
+env:
+  CLAUDE_CODE_VERSION: "2.1.358"
+  EXPECTED_APP_SLUG: stator-agent-ys
+
+jobs:
+  work:
+    # Holds only the Claude token. Cannot push.
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: worker
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    outputs:
+      changed: ${{ steps.patch.outputs.changed }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+      - run: npm install -g "@anthropic-ai/claude-code@$CLAUDE_CODE_VERSION"
+      - name: Run the worker (file tools only, no shell or network tools)
+        env:
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          TASK: ${{ inputs.task }}
+        run: |
+          set -euo pipefail
+          [ -n "$CLAUDE_CODE_OAUTH_TOKEN" ] || { echo "Worker token missing: stopping"; exit 1; }
+          printf '%s' "$TASK" | claude -p \
+            --tools "Read,Glob,Grep,Edit,Write" \
+            --permission-mode acceptEdits \
+            --setting-sources user \
+            --strict-mcp-config
+      - name: Collect the change
+        id: patch
+        run: |
+          set -euo pipefail
+          git -c core.hooksPath=/dev/null -c core.fsmonitor=false add -A
+          if git diff --cached --quiet; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          git diff --cached --binary --no-ext-diff > "$RUNNER_TEMP/change.patch"
+          git diff --cached --text --no-ext-diff --no-textconv > "$RUNNER_TEMP/scan.txt"
+          echo "changed=true" >> "$GITHUB_OUTPUT"
+      - name: Refuse a change that holds the Claude token
+        if: steps.patch.outputs.changed == 'true'
+        env:
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+        run: |
+          if grep -qaF -- "$CLAUDE_CODE_OAUTH_TOKEN" "$RUNNER_TEMP/scan.txt"; then
+            echo "Change holds the worker token: stopping"
+            exit 1
+          fi
+      - if: steps.patch.outputs.changed == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: change
+          path: ${{ runner.temp }}/change.patch
+          retention-days: 3
+
+  publish:
+    # Runs no agent and no code from the patch.
+    needs: work
+    if: needs.work.outputs.changed == 'true' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: publish
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: change
+          path: ${{ runner.temp }}/change
+      - id: app
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          client-id: ${{ vars.STATOR_APP_CLIENT_ID }}
+          private-key: ${{ secrets.STATOR_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+      - name: Check identity before any write
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          APP_SLUG: ${{ steps.app.outputs.app-slug }}
+        run: |
+          set -euo pipefail
+          export GH_CONFIG_DIR="$RUNNER_TEMP/gh-stator"
+          [ "$APP_SLUG" = "$EXPECTED_APP_SLUG" ] || { echo "Wrong app: stopping"; exit 1; }
+          repos=$(gh api /installation/repositories --jq '[.repositories[].full_name] | join(",")')
+          [ "$repos" = "$GITHUB_REPOSITORY" ] || { echo "Token reaches the wrong repositories: stopping"; exit 1; }
+      - name: Push a new branch and open a pull request
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          APP_SLUG: ${{ steps.app.outputs.app-slug }}
+          TASK: ${{ inputs.task }}
+        run: |
+          set -euo pipefail
+          export GH_CONFIG_DIR="$RUNNER_TEMP/gh-stator"
+          git apply --index "$RUNNER_TEMP/change/change.patch"
+          # -z keeps names raw; otherwise git quotes unusual names and they slip past the check.
+          git diff --cached --name-only --no-renames -z > "$RUNNER_TEMP/files.txt"
+          if grep -zEiq '^(\.github|\.claude)(/|$)|(^|/)\.mcp\.json$' "$RUNNER_TEMP/files.txt"; then
+            echo "Change touches protected paths: stopping"
+            exit 1
+          fi
+          branch="agent/run-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          bot_id=$(gh api "/users/${APP_SLUG}%5Bbot%5D" --jq .id)
+          git config user.name "${APP_SLUG}[bot]"
+          git config user.email "${bot_id}+${APP_SLUG}[bot]@users.noreply.github.com"
+          git commit -q -m "Worker change (run ${GITHUB_RUN_ID})"
+          basic=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
+          echo "::add-mask::$basic"
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $basic" \
+            push origin "HEAD:refs/heads/$branch"
+          gh api "repos/$GITHUB_REPOSITORY/pulls" \
+            -f title="Worker change (run $GITHUB_RUN_ID)" \
+            -f head="$branch" -f base=main \
+            -f body="Task given to the worker: $TASK" --jq .html_url
